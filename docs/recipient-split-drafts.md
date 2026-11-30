@@ -1,4 +1,4 @@
-# Recipient split drafts, version 1.18.0
+# Recipient split drafts, version 1.19.0
 
 A friend can describe a new expense, upload a receipt in a separate message,
 clarify who paid and who had which items, then confirm a calculation preview.
@@ -30,7 +30,9 @@ clarification. Unreadable evidence is never converted into invented facts.
    and available through the existing bill-context tools.
 
 Pending incoming corrections, unsubmitted versions, changed permissions and
-stale approval messages block the write. Explicitly approving a different draft
+stale approval messages block the write. Explicitly targeted updates block only
+the relevant proposal; unresolved message routing remains conservative until
+Violet knows which bill is being discussed. Explicitly approving a different draft
 through a reply to an old review is disallowed. Same-date/same-total ledger
 candidates require owner duplicate review. A rejection keeps the draft and its
 receipts available for correction and resubmission. Cancellation closes it.
@@ -71,6 +73,45 @@ It never automatically sends a payment request or QR code. The owner must ask fo
 those separately. Whole-bill allocations round the nonpayer's share once and leave
 the remainder with the payer, in either direction.
 
+## Pending approval queue
+
+Every expense has its own ID, revision, receipt association and review status.
+`split_chat_focus` stores the proposal being discussed independently of the queue.
+A friend can start a new expense while another is submitted, rejected or unfinished.
+Explicit Telegram replies and natural references select older proposals. Unknown
+references require a short clarification, never silently rewriting the latest bill.
+The owner can use paginated `list_split_drafts` with a submitted-status filter.
+
+Receipt extraction loads the selected proposal's historical attachments only
+after routing. Unassigned receipt IDs must be selected explicitly; receipt limits
+apply to each expense rather than the whole contact. A targeted but unassigned
+receipt blocks that bill's approval until associated or explicitly ignored.
+Ignoring changes only its routing state; original bytes and text remain retained.
+The inbox stores a separate `target_draft_id` hint, so pending or rejected uploads
+never become reviewed evidence merely by arriving. Editing a submitted proposal
+withdraws its earlier review, and cancellation notifies the owner independently.
+
+`prepare_split_review_batch` freezes up to 25 selected submitted proposals into
+an owner summary. It queues that summary through the existing durable outbox.
+`inspect_split_review_batch` returns the saved summary and current delivery/status
+information without substituting newly submitted expenses. The owner reviews the
+summary and replies **Approve all shown**, or explicitly approves its batch ID
+through the owner assistant in a later turn. Every summary part must be delivered
+to the current owner destination; partial or uncertain delivery cannot authorize it.
+
+Batch approval checks saved revisions, data, contact versions and live duplicate
+candidates. It approves eligible entries and reports blocked entries individually.
+A duplicate flag in the original summary always requires separate review, even if
+it later disappears. New submissions are never included. The stored result makes
+repeated approval idempotent. Summaries expire after 24 hours. Single-entry review
+remains available through its original notification or the owner review tools.
+
+The migration transaction removes the old one-open-proposal unique index, creates
+focus and review-summary tables, and adds the inbox routing hint. Existing drafts,
+versions, receipts and delivery records are preserved; old open drafts provide the
+initial focus when none has been selected. It creates no ledger records and sends
+no new notifications by itself. Normal workers can still finish already queued work.
+
 ## Persistence and recovery
 
 Additive tables: `split_drafts`, `split_draft_versions`, `split_inbox`,
@@ -110,10 +151,10 @@ in its original audit record but is not reused as the current bill title.
   submission or message send is required to validate the code.
 - Deploy the approved PR. Startup adds the tables and uses the existing delivery
   gate; it does not notify past senders or replay historical screenshots.
-- Verify version 1.18.0, existing scheduler health and `split_submissions` queue
+- Verify version 1.19.0, existing scheduler health and `split_submissions` queue
   counts. Check ordinary owner/contributor conversations still work, including
-  natural shared-tab questions while a draft is pending. No schema migration is
-  needed for the bilateral extension; it uses the existing draft/evidence tables.
+  natural shared-tab questions while several expenses await approval. Verify the
+  idempotent queue migration preserved all pre-existing drafts and receipts.
 - With separate authorization, run a recipient canary: describe a bill, upload a
   receipt separately, clarify payer, confirm preview, reject with a note, correct
   and resubmit, then approve. Verify no balance change before approval and exactly
@@ -123,6 +164,10 @@ in its original audit record but is not reused as the current bill title.
   do not invent or import an expense from the chat screenshots.
 
 If rolling back, pause non-owner conversations and the payment delivery worker
-first and inspect pending drafts. Older versions assume sender-paid full bills and restore contributor direct
-writes, so do not resume friend chats on those versions. Keep their evidence
-and approved financial records intact and explain the temporary pause to users.
+first and inspect pending drafts. Versions before the queue cannot recreate their
+one-open-draft index when multiple open proposals exist, so a direct binary
+rollback can fail at startup. Keep a compatible version or use a reviewed recovery
+migration that preserves every proposal. Do not delete or auto-approve entries to
+satisfy the old index. Still older versions also restore contributor direct writes.
+Keep the evidence and approved financial records intact and explain the temporary
+pause to users.

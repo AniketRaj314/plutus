@@ -13,6 +13,11 @@ import type { V2ToolDefinition } from "./v2-tools";
 import { getBillContext, saveBillExplanation } from "../payments/bill-context";
 import { relayOwnerReply } from "../payments/chat-delivery";
 import { managePaymentQr } from "../payments/qr";
+import {
+  prepareSplitReviewBatch,
+  approveSplitReviewBatch,
+  inspectSplitReviewBatch,
+} from "../payments/split-review-queue";
 import { inspectSplit, reviewSplit } from "../payments/split-drafts";
 
 const text = { type: "string" };
@@ -36,16 +41,71 @@ export const contactTools: V2ToolDefinition[] = [
     requiresOwner: true,
     description:
       "List sender-submitted split drafts and their approval state. These do not change balances until explicit owner approval. Includes notification delivery state.",
-    parameters: object({}),
-    handler: (db, _args, context) => {
+    parameters: object({
+      status: {
+        type: "string",
+        enum: ["draft", "submitted", "rejected", "approved", "cancelled"],
+      },
+      offset: { type: "integer", minimum: 0 },
+    }),
+    handler: (db, args, context) => {
       requireOwner(context);
+      const input = z
+        .object({
+          status: z
+            .enum(["draft", "submitted", "rejected", "approved", "cancelled"])
+            .optional(),
+          offset: z.number().int().min(0).default(0),
+        })
+        .strict()
+        .parse(args);
       return db
         .prepare(
           `SELECT d.id,c.display_name,d.revision,d.status,d.data,d.raw_transaction_id,
         (SELECT group_concat(status) FROM split_outbox o WHERE o.draft_id=d.id AND o.revision=d.revision AND o.audience='owner') AS owner_delivery
-        FROM split_drafts d JOIN contacts c ON c.id=d.contact_id ORDER BY d.updated_at DESC LIMIT 30`,
+        FROM split_drafts d JOIN contacts c ON c.id=d.contact_id WHERE (? IS NULL OR d.status=?) ORDER BY d.updated_at DESC,d.rowid DESC LIMIT 30 OFFSET ?`,
         )
-        .all();
+        .all(input.status ?? null, input.status ?? null, input.offset);
+    },
+  },
+  {
+    name: "prepare_split_review_batch",
+    requiresOwner: true,
+    description:
+      "Prepare and queue an exact owner review summary for up to 25 submitted proposals. This changes no balances. Show the returned summary without hiding rows or duplicate flags. The owner must review its delivered Telegram message and explicitly approve in a later turn. Never treat listing the queue as approval.",
+    parameters: object(
+      { ids: { type: "array", items: text, minItems: 1, maxItems: 25 } },
+      ["ids"],
+    ),
+    handler: (db, args, context) => {
+      requireOwner(context);
+      return prepareSplitReviewBatch(
+        db,
+        z.array(id).min(1).max(25).parse(args.ids),
+        context,
+      );
+    },
+  },
+  {
+    name: "inspect_split_review_batch",
+    requiresOwner: true,
+    description:
+      "Read the exact saved queue summary, reviewed revisions, current statuses, delivery results and any recorded approval outcome. Use this when discussing a reply to a queue summary, rather than substituting the current pending queue.",
+    parameters: object({ batch_id: text }, ["batch_id"]),
+    handler: (db, args, context) => {
+      requireOwner(context);
+      return inspectSplitReviewBatch(db, id.parse(args.batch_id), context);
+    },
+  },
+  {
+    name: "approve_split_review_batch",
+    requiresOwner: true,
+    description:
+      "Approve ONLY the immutable, previously delivered review summary after Aniket explicitly says to approve those shown entries. Use its exact batch_id from the reviewed message, never prepare a new batch in the approval turn. Changed, duplicate-flagged and blocked proposals are skipped. Return approved and skipped results accurately; individual review is still available.",
+    parameters: object({ batch_id: text }, ["batch_id"]),
+    handler: (db, args, context) => {
+      requireOwner(context);
+      return approveSplitReviewBatch(db, id.parse(args.batch_id), context);
     },
   },
   {

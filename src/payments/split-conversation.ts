@@ -16,6 +16,9 @@ import { billLabel } from "./bill-label";
 import type { PaymentRequest } from "./requests";
 import {
   activeSplit,
+  focusSplit,
+  recipientSplitReference,
+  type SplitDraft,
   calculateSplit,
   saveSplit,
   splitDataSchema,
@@ -41,6 +44,9 @@ const resultSchema = z
   .object({
     route: z.enum(["draft", "existing", "chat"]),
     request_id: z.string().nullable(),
+    draft_id: z.string().nullable().optional(),
+    receipt_message_ids: z.array(z.number().int()).max(4).optional(),
+    discard_receipt_message_ids: z.array(z.number().int()).max(4).optional(),
     tab_view: z.enum(["current", "full"]).optional(),
     reply: z.string().min(1).max(1600),
     draft_action: z.enum(["edit", "submit", "cancel", "status"]),
@@ -91,34 +97,22 @@ export function acceptSplitMessage(
     )
       throw new SplitInputError("Please send a photo or PDF under 10 MB.");
   }
-  const active = activeSplit(db, person.contact_id);
-  if (media.length) {
-    const previous = db
-      .prepare(
-        "SELECT media FROM split_inbox WHERE contact_id=? AND (draft_id=? OR (draft_id IS NULL AND route='chat') OR status IN ('pending','processing'))",
-      )
-      .all(person.contact_id, active?.id ?? null) as Array<{ media: string }>;
-    if (
-      new Set([
-        ...previous.flatMap((e) =>
-          JSON.parse(e.media).map((f: AgentImageInput) => f.data_url),
-        ),
-        ...media.map((f) => f.data_url),
-      ]).size > 4
-    )
-      throw new SplitInputError(
-        "This draft already has four receipts. Finish or cancel it before uploading more; your saved draft is unchanged.",
-      );
-  }
   if (/^\/retry$/i.test(input.text.trim()))
     db.prepare(
       "UPDATE split_inbox SET status='pending',attempts=0 WHERE contact_id=? AND status='failed'",
     ).run(person.contact_id);
+  const replyDraft = recipientSplitReference(
+    db,
+    person.contact_id,
+    input.userId,
+    input.chatId,
+    input.replyTo,
+  );
   return Number(
     db
       .prepare(
-        `INSERT INTO split_inbox(contact_id,user_id,chat_id,message_id,reply_to_message_id,text,media,created_at)
-    VALUES (?,?,?,?,?,?,?,?)`,
+        `INSERT INTO split_inbox(contact_id,user_id,chat_id,message_id,reply_to_message_id,text,media,created_at,target_draft_id)
+    VALUES (?,?,?,?,?,?,?,?,?)`,
       )
       .run(
         person.contact_id,
@@ -133,6 +127,7 @@ export function acceptSplitMessage(
             ? input.sentAt * 1000
             : Date.now(),
         ).toISOString(),
+        replyDraft?.id ?? null,
       ).lastInsertRowid,
   );
 }
@@ -143,7 +138,14 @@ function conversationPacket(db: Database.Database, event: Inbox) {
       "SELECT * FROM payment_requests WHERE contact_id=? AND status='sent' ORDER BY sent_at DESC LIMIT 30",
     )
     .all(event.contact_id) as PaymentRequest[];
-  const draft = activeSplit(db, event.contact_id);
+  const replyDraft = recipientSplitReference(
+    db,
+    event.contact_id,
+    event.user_id,
+    event.chat_id,
+    event.reply_to_message_id ?? undefined,
+  );
+  const draft = replyDraft ?? activeSplit(db, event.contact_id);
   const session = db
     .prepare(
       "SELECT request_id,pending_text FROM payment_chat_sessions WHERE contact_id=?",
@@ -178,7 +180,20 @@ function conversationPacket(db: Database.Database, event: Inbox) {
       sent_at: event.created_at,
       reply_to_message_id: event.reply_to_message_id,
     },
+    context_loaded_for: null as string | null,
+    receipt_context_loaded: false,
+    reply_draft_id: replyDraft?.id ?? null,
     draft: draft ? { ...draft, data: JSON.parse(draft.data) } : null,
+    open_drafts: db
+      .prepare(
+        "SELECT * FROM split_drafts WHERE contact_id=? AND status IN ('draft','submitted','rejected') ORDER BY updated_at DESC,rowid DESC LIMIT 50",
+      )
+      .all(event.contact_id)
+      .map((row) => {
+        const d = row as SplitDraft;
+        return { ...d, data: JSON.parse(d.data) };
+      }),
+    draft_history: [] as unknown[],
     recent_drafts: db
       .prepare(
         "SELECT id,revision,status,data,review_note,updated_at FROM split_drafts WHERE contact_id=? ORDER BY updated_at DESC LIMIT 8",
@@ -201,7 +216,7 @@ function conversationPacket(db: Database.Database, event: Inbox) {
     })),
     history: db
       .prepare(
-        "SELECT text,response,created_at FROM split_inbox WHERE contact_id=? AND id<? AND status='done' ORDER BY id DESC LIMIT 24",
+        "SELECT message_id,draft_id,text,response,created_at FROM split_inbox WHERE contact_id=? AND id<? AND status='done' ORDER BY id DESC LIMIT 24",
       )
       .all(event.contact_id, event.id)
       .reverse(),
@@ -220,10 +235,11 @@ export const answerSplit: AnswerSplit = async (packet, media) => {
     store: false,
     max_output_tokens: 6000,
     instructions: `You are Violet helping this authenticated friend with shared expenses with Aniket.
-Return ONLY JSON with keys route (draft|existing|chat), request_id (string|null), reply (short natural text), draft_action (edit|submit|cancel|status), draft (object|null), and optional tab_view (current|full).
+Return ONLY JSON with keys route (draft|existing|chat), request_id (string|null), reply (short natural text), draft_action (edit|submit|cancel|status), draft (object|null), and optional tab_view (current|full), draft_id (string|null), receipt_message_ids (array of message IDs), discard_receipt_message_ids (array of message IDs).
 Choose draft for a new shared purchase or amount owed in EITHER direction, a receipt, or a follow-up to their draft. Both contributors and recipients use this same approval flow. Never refuse because Aniket paid. Saying 'new split' overrides an old bill/menu. Never require /tab or a menu number to escape it.
 Choose existing only when the user means one of sent_requests; select its exact id. If ambiguous, ask one short conversational question with at most 3 dated choices. Avoid repeatedly listing all bills. /splits means show concise dated choices. /start is a warm greeting explaining they can ask about old splits or upload a new receipt for approval.
-Remember ALL supplied history and previous_bill_selection.pending_text when interpreting a newly received receipt. Resolve relative dates against that message's sent_at in Asia/Kolkata, not the processing date. Images/PDFs may arrive separately from the instructions. Use the current draft as accumulated facts; preserve everything not corrected. Do not treat a photo's arrival as consent to submit. Never attach a different bill's receipt to the draft silently; clarify first. When a draft is already open, ask the sender to finish or cancel it before starting another.
+Remember ALL supplied history and previous_bill_selection.pending_text when interpreting a newly received receipt. Resolve relative dates against that message's sent_at in Asia/Kolkata, not the processing date. Images/PDFs may arrive separately from the instructions. Use the current draft as accumulated facts; preserve everything not corrected. Do not treat a photo's arrival as consent to submit. Never attach a different bill's receipt to the draft silently; clarify first. There is an approval queue: pending and rejected proposals NEVER block a new expense. Each expense is separate. For route=draft ALWAYS specify draft_id: null for a genuinely NEW expense, or the exact id from open_drafts/reply_draft_id for a correction, confirmation, cancellation or status question. Never overwrite an earlier proposal to start a new bill. Natural references, dated titles and explicit Telegram replies select the relevant proposal; if unclear, ask one short question. A bare yes confirms the focused preview only, never every pending proposal. You can switch between unfinished drafts; do not require commands or waiting for Aniket.
+Only current-message media is initially attached. Historical receipts are loaded after selection; context_loaded_for identifies the loaded proposal. Do not treat another proposal's items, date, receipt or chat as evidence for this one. For unassigned_receipts, specify receipt_message_ids ONLY for receipts clearly belonging to the selected expense; ask if ambiguous. The server may call you again with the selected proposal's receipt and draft_history. Keep the same draft_id and receipt_message_ids on that call. If the sender explicitly asks to ignore a previously unassigned receipt, put only those message IDs in discard_receipt_message_ids. Original evidence remains stored. Never discard receipts automatically to bypass a limit. Never claim to have read an attachment that is not supplied.
 For route=draft, draft may be null for status/submit/cancel. For edit, return the COMPLETE updated draft, with:
 title:string (short stable bill name, never today/yesterday), date:YYYY-MM-DD|null, currency:ISO code, payer:sender|aniket|unknown,
 amount_basis:bill_total|owed_share (bill_total when the full bill is known, owed_share when only the portion owed is known),
@@ -298,33 +314,116 @@ export async function processSplitInbox(
       const packet = conversationPacket(db, event);
       const unassigned = db
         .prepare(
-          "SELECT id,media FROM split_inbox WHERE contact_id=? AND draft_id IS NULL AND route='chat' AND status='done' AND id<? AND media!='[]' ORDER BY id",
+          "SELECT id,message_id,media FROM split_inbox WHERE contact_id=? AND draft_id IS NULL AND route='chat' AND status='done' AND id<? AND media!='[]' ORDER BY id",
         )
         .all(event.contact_id, event.id) as Array<{
         id: number;
+        message_id: number;
         media: string;
       }>;
-      const mediaRows = [
-        ...(packet.draft
+      const currentMedia: AgentImageInput[] = JSON.parse(event.media);
+      let uniqueMedia = currentMedia;
+      let answer = resultSchema.parse(
+        await (options.answer ?? answerSplit)(packet, currentMedia),
+      );
+      if (
+        answer.route === "draft" &&
+        answer.draft_id === undefined &&
+        packet.open_drafts.length > 1 &&
+        !packet.reply_draft_id
+      )
+        throw new SplitInputError(
+          "Which expense do you mean? Reply to its preview, or tell me this is a new expense.",
+        );
+      const selectedId =
+        answer.route === "draft"
+          ? answer.draft_id !== undefined
+            ? answer.draft_id
+            : (packet.draft?.id ?? null)
+          : null;
+      const selected = selectedId
+        ? [packet.draft, ...packet.open_drafts].find(
+            (d) => d?.id === selectedId,
+          )
+        : undefined;
+      if (selectedId && !selected) throw new Error("unknown_draft");
+      const receiptIds = answer.receipt_message_ids ?? [];
+      const discardIds = answer.discard_receipt_message_ids ?? [];
+      if (
+        discardIds.some(
+          (id) =>
+            receiptIds.includes(id) ||
+            !unassigned.some((row) => row.message_id === id),
+        )
+      )
+        throw new Error("unknown_discard_receipt");
+      const selectedUnassigned = unassigned.filter((row) =>
+        receiptIds.includes(row.message_id),
+      );
+      if (
+        receiptIds.some(
+          (id) => !unassigned.some((row) => row.message_id === id),
+        )
+      )
+        throw new Error("unknown_receipt");
+      if (answer.route === "draft") {
+        db.prepare(
+          "UPDATE split_inbox SET target_draft_id=? WHERE id=? AND status='processing' AND lease=?",
+        ).run(selectedId, event.id, event.lease);
+        const historical = selectedId
           ? (db
               .prepare(
-                "SELECT media FROM split_inbox WHERE draft_id=? AND id<? ORDER BY id",
+                "SELECT media FROM split_inbox WHERE draft_id=? AND contact_id=? AND id<? ORDER BY id",
               )
-              .all(packet.draft.id, event.id) as Array<{ media: string }>)
-          : []),
-        ...unassigned,
-      ];
-      const media: AgentImageInput[] = [
-        ...mediaRows.flatMap((e) => JSON.parse(e.media)),
-        ...JSON.parse(event.media),
-      ];
-      const uniqueMedia = [
-        ...new Map(media.map((m) => [m.data_url, m])).values(),
-      ];
-      if (uniqueMedia.length > 4) throw new Error("receipt_limit");
-      let answer = resultSchema.parse(
-        await (options.answer ?? answerSplit)(packet, uniqueMedia),
-      );
+              .all(selectedId, event.contact_id, event.id) as Array<{
+              media: string;
+            }>)
+          : [];
+        uniqueMedia = [
+          ...new Map(
+            [...historical, ...selectedUnassigned, { media: event.media }]
+              .flatMap((row) => JSON.parse(row.media) as AgentImageInput[])
+              .map((m) => [m.data_url, m]),
+          ).values(),
+        ];
+        if (uniqueMedia.length > 4)
+          throw new SplitInputError(
+            "This expense already has four receipts. Please clarify which receipt belongs to it; other expenses have separate receipt limits.",
+          );
+        if (
+          historical.some((r) => JSON.parse(r.media).length) ||
+          selectedUnassigned.length ||
+          (selectedId && selectedId !== packet.draft?.id)
+        ) {
+          answer = resultSchema.parse(
+            await (options.answer ?? answerSplit)(
+              {
+                ...packet,
+                context_loaded_for: selectedId,
+                receipt_context_loaded: true,
+                draft: selected ?? null,
+                draft_history: selectedId
+                  ? db
+                      .prepare(
+                        "SELECT message_id,text,response,created_at FROM split_inbox WHERE draft_id=? AND contact_id=? AND id<? ORDER BY id DESC LIMIT 30",
+                      )
+                      .all(selectedId, event.contact_id, event.id)
+                      .reverse()
+                  : [],
+              },
+              uniqueMedia,
+            ),
+          );
+          if (
+            answer.route !== "draft" ||
+            (answer.draft_id !== undefined && answer.draft_id !== selectedId) ||
+            (answer.receipt_message_ids !== undefined &&
+              JSON.stringify([...answer.receipt_message_ids].sort()) !==
+                JSON.stringify([...receiptIds].sort()))
+          )
+            throw new Error("receipt_context_changed");
+        }
+      }
       if (
         answer.route === "chat" &&
         answer.tab_view === "full" &&
@@ -357,6 +456,16 @@ export async function processSplitInbox(
         );
         if (answer.route !== "chat") throw new Error("unexpected_tab_action");
       }
+      if (
+        answer.route === "draft" &&
+        ["status", "submit"].includes(answer.draft_action) &&
+        (currentMedia.length > 0 || selectedUnassigned.length > 0)
+      ) {
+        answer.draft_action = "edit";
+        answer.draft =
+          answer.draft ??
+          (selected ? splitDataSchema.parse(selected.data) : null);
+      }
       db.transaction(() => {
         if (
           !db
@@ -375,9 +484,31 @@ export async function processSplitInbox(
           livePerson.delivery_status !== "ready"
         )
           throw new Error("connection_changed");
+        for (const id of discardIds)
+          db.prepare(
+            "UPDATE split_inbox SET route='discarded' WHERE contact_id=? AND message_id=? AND draft_id IS NULL AND route='chat' AND status='done'",
+          ).run(event.contact_id, id);
         let text = answer.reply.replace(/\u2014/g, ", ");
         let preview = false;
-        let draft = activeSplit(db, event.contact_id);
+        let draft = selectedId
+          ? (db
+              .prepare(
+                "SELECT * FROM split_drafts WHERE id=? AND contact_id=? AND user_id=?",
+              )
+              .get(selectedId, event.contact_id, event.user_id) as
+              | SplitDraft
+              | undefined)
+          : undefined;
+        if (
+          answer.route === "draft" &&
+          selectedId &&
+          (!draft ||
+            draft.revision !== selected?.revision ||
+            draft.status !== selected?.status ||
+            (answer.draft_action !== "status" &&
+              !["draft", "submitted", "rejected"].includes(draft.status)))
+        )
+          throw new Error("draft_changed_during_response");
         if (answer.route === "existing") {
           if (!packet.sent_requests.some((r) => r.id === answer.request_id))
             throw new Error("unknown_request");
@@ -388,11 +519,11 @@ export async function processSplitInbox(
             text: event.text,
             request_id: answer.request_id!,
             media: [
-              ...unassigned.flatMap((e) => JSON.parse(e.media)),
+              ...selectedUnassigned.flatMap((e) => JSON.parse(e.media)),
               ...JSON.parse(event.media),
             ],
           });
-          for (const saved of unassigned)
+          for (const saved of selectedUnassigned)
             db.prepare(
               "UPDATE split_inbox SET route='existing' WHERE id=?",
             ).run(saved.id);
@@ -410,16 +541,18 @@ export async function processSplitInbox(
               db,
               event.user_id,
               answer.draft,
-              JSON.parse(event.media).length > 0 || unassigned.length > 0,
+              JSON.parse(event.media).length > 0 ||
+                selectedUnassigned.length > 0,
+              { id: selectedId, revision: selected?.revision },
             );
-            for (const saved of unassigned)
+            for (const saved of selectedUnassigned)
               db.prepare("UPDATE split_inbox SET draft_id=? WHERE id=?").run(
                 draft.id,
                 saved.id,
               );
             if (
-              packet.draft?.status === "submitted" &&
-              draft.revision !== packet.draft.revision
+              selected?.status === "submitted" &&
+              draft.revision !== selected.revision
             )
               queueSplitMessage(db, {
                 userId: event.user_id,
@@ -430,6 +563,7 @@ export async function processSplitInbox(
               });
           }
           if (!draft) throw new Error("missing_draft");
+          focusSplit(db, draft);
           db.prepare("UPDATE split_inbox SET draft_id=? WHERE id=?").run(
             draft.id,
             event.id,
@@ -444,15 +578,27 @@ export async function processSplitInbox(
             db.prepare(
               "UPDATE split_outbox SET status='cancelled' WHERE draft_id=? AND status='queued'",
             ).run(draft.id);
+            if (draft.status === "submitted")
+              queueSplitMessage(db, {
+                userId: event.user_id,
+                audience: "owner",
+                draft: {
+                  ...draft,
+                  revision: draft.revision + 1,
+                  status: "cancelled",
+                },
+                key: `withdraw-cancel:${draft.id}:${draft.revision + 1}`,
+                text: `${person.counterparty_name} withdrew ${JSON.parse(draft.data).title}. That proposal is cancelled; no balance changed. Other pending expenses are unchanged.`,
+              });
             text = "Cancelled that draft. Your shared balance has not changed.";
             draft = undefined;
           } else if (answer.draft_action === "submit") {
-            if (JSON.parse(event.media).length)
+            if (JSON.parse(event.media).length || selectedUnassigned.length)
               throw new Error("Review the new receipt before submitting.");
             try {
               submitSplit(db, draft);
               text =
-                "Your split is submitted for Aniket's approval. I'll let you know his decision. The balance stays unchanged until he approves.";
+                "Added to Aniket's approval queue. You can add another expense now. I'll let you know his decision; your balance stays unchanged until approval.";
             } catch (e) {
               text =
                 e instanceof Error
@@ -463,7 +609,7 @@ export async function processSplitInbox(
             try {
               calculateSplit(JSON.parse(draft.data));
               const changed =
-                draft.revision !== packet.draft?.revision ||
+                draft.revision !== selected?.revision ||
                 !db
                   .prepare(
                     "SELECT 1 FROM split_outbox WHERE draft_id=? AND revision=? AND dedupe_key LIKE 'preview:%'",
@@ -492,7 +638,30 @@ export async function processSplitInbox(
           "UPDATE split_inbox SET status='done',response=?,route=?,lease=NULL,lease_until=NULL WHERE id=?",
         ).run(text, answer.route, event.id);
       })();
-    } catch {
+    } catch (error) {
+      if (error instanceof SplitInputError) {
+        db.transaction(() => {
+          if (
+            !db
+              .prepare(
+                "SELECT 1 FROM split_inbox WHERE id=? AND lease=? AND status='processing'",
+              )
+              .get(event.id, event.lease)
+          )
+            return;
+          db.prepare(
+            "UPDATE split_inbox SET status='done',route='chat',response=?,lease=NULL,lease_until=NULL WHERE id=?",
+          ).run(error.message, event.id);
+          queueSplitMessage(db, {
+            userId: event.user_id,
+            audience: "recipient",
+            key: `input-error:${event.id}`,
+            text: error.message,
+            replyTo: event.message_id,
+          });
+        })();
+        continue;
+      }
       db.transaction(() => {
         const r = db
           .prepare(

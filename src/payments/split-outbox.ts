@@ -224,7 +224,7 @@ export function ownerSplitReference(
   if (message === undefined) return undefined;
   return db
     .prepare(
-      "SELECT draft_id,revision FROM split_outbox WHERE audience='owner' AND status='sent' AND chat_id=? AND thread_id IS ? AND telegram_message_id=?",
+      "SELECT draft_id,revision FROM split_outbox WHERE audience='owner' AND status='sent' AND draft_id IS NOT NULL AND revision IS NOT NULL AND chat_id=? AND thread_id IS ? AND telegram_message_id=?",
     )
     .get(chat, thread ?? null, message) as
     | { draft_id: string; revision: number }

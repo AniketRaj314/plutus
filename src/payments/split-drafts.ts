@@ -79,9 +79,47 @@ export function activeSplit(
 ): SplitDraft | undefined {
   return db
     .prepare(
-      "SELECT * FROM split_drafts WHERE contact_id=? AND status IN ('draft','submitted','rejected')",
+      `SELECT d.* FROM split_drafts d LEFT JOIN split_chat_focus f
+    ON f.contact_id=d.contact_id AND f.draft_id=d.id
+    WHERE d.contact_id=? AND d.status IN ('draft','submitted','rejected')
+    ORDER BY (f.draft_id IS NOT NULL) DESC,d.updated_at DESC,d.rowid DESC LIMIT 1`,
     )
     .get(contactId) as SplitDraft | undefined;
+}
+export function focusSplit(db: Database.Database, draft: SplitDraft) {
+  db.prepare(
+    "INSERT INTO split_chat_focus(contact_id,draft_id) VALUES (?,?) ON CONFLICT(contact_id) DO UPDATE SET draft_id=excluded.draft_id",
+  ).run(draft.contact_id, draft.id);
+}
+export function recipientSplitReference(
+  db: Database.Database,
+  contactId: string,
+  userId: string,
+  chatId: string,
+  messageId?: number,
+) {
+  if (!messageId) return undefined;
+  const row = db
+    .prepare(
+      `SELECT draft_id FROM split_outbox WHERE contact_id=? AND user_id=? AND chat_id=?
+    AND audience='recipient' AND status='sent' AND telegram_message_id=? AND draft_id IS NOT NULL
+    UNION ALL SELECT COALESCE(draft_id,target_draft_id) AS draft_id FROM split_inbox WHERE contact_id=? AND user_id=? AND chat_id=? AND message_id=? AND COALESCE(draft_id,target_draft_id) IS NOT NULL LIMIT 1`,
+    )
+    .get(
+      contactId,
+      userId,
+      chatId,
+      messageId,
+      contactId,
+      userId,
+      chatId,
+      messageId,
+    ) as { draft_id: string } | undefined;
+  return row
+    ? (db
+        .prepare("SELECT * FROM split_drafts WHERE id=? AND contact_id=?")
+        .get(row.draft_id, contactId) as SplitDraft | undefined)
+    : undefined;
 }
 export function calculateSplit(input: SplitData) {
   const d = splitDataSchema.parse(input);
@@ -188,14 +226,37 @@ export function saveSplit(
   userId: string,
   data: SplitData,
   evidenceChanged = false,
+  target?: { id: string | null; revision?: number },
 ): SplitDraft {
   return db.transaction(() => {
     const person = getTelegramRecipient(db, userId);
     if (!person || person.delivery_status !== "ready")
       throw new Error("Active private connection required");
     const normalized = JSON.stringify(splitDataSchema.parse(data));
-    const prior = activeSplit(db, person.contact_id);
-    if (prior?.data === normalized && !evidenceChanged) return prior;
+    const prior = target
+      ? target.id
+        ? (db
+            .prepare(
+              "SELECT * FROM split_drafts WHERE id=? AND contact_id=? AND user_id=?",
+            )
+            .get(target.id, person.contact_id, userId) as
+            | SplitDraft
+            | undefined)
+        : undefined
+      : activeSplit(db, person.contact_id);
+    if (
+      target?.id &&
+      (!prior ||
+        !["draft", "submitted", "rejected"].includes(prior.status) ||
+        (target.revision !== undefined && prior.revision !== target.revision))
+    )
+      throw new Error(
+        "That proposal changed or is closed. Review its latest version.",
+      );
+    if (prior?.data === normalized && !evidenceChanged) {
+      focusSplit(db, prior);
+      return prior;
+    }
     const at = new Date().toISOString();
     if (prior) {
       db.prepare(
@@ -207,9 +268,11 @@ export function saveSplit(
       db.prepare(
         "INSERT INTO split_draft_versions(draft_id,revision,data,created_at) VALUES (?,?,?,?)",
       ).run(prior.id, prior.revision + 1, normalized, at);
-      return db
+      const updated = db
         .prepare("SELECT * FROM split_drafts WHERE id=?")
         .get(prior.id) as SplitDraft;
+      focusSplit(db, updated);
+      return updated;
     }
     const id = randomUUID();
     db.prepare(
@@ -218,9 +281,11 @@ export function saveSplit(
     db.prepare(
       "INSERT INTO split_draft_versions(draft_id,revision,data,created_at) VALUES (?,?,?,?)",
     ).run(id, 1, normalized, at);
-    return db
+    const created = db
       .prepare("SELECT * FROM split_drafts WHERE id=?")
       .get(id) as SplitDraft;
+    focusSplit(db, created);
+    return created;
   })();
 }
 export function submitSplit(db: Database.Database, draft: SplitDraft) {
@@ -313,10 +378,11 @@ export function inspectSplit(
       AND (?='owed_share' AND COALESCE(amount_inr,CASE WHEN currency='INR' THEN amount END)>=?
         OR ?!='owed_share' AND COALESCE(amount_inr,CASE WHEN currency='INR' THEN amount END)=?)
     UNION ALL
-    SELECT id,merchant_clean,occurred_at,gross_amount_inr,gross_amount_inr,'reported_share'
-    FROM envelope_entries
-    WHERE raw_transaction_id IS NULL AND superseded_at IS NULL AND state='actual'
-      AND date(occurred_at,'+5 hours','+30 minutes')=? AND created_by LIKE 'owner_approval:%'
+    SELECT id,json_extract(data,'$.title'),json_extract(data,'$.date'),json_extract(data,'$.total_paise')/100.0,json_extract(data,'$.total_paise')/100.0,'reported_share'
+    FROM split_drafts
+    WHERE status='approved' AND raw_transaction_id IS NULL AND contact_id=?
+      AND json_extract(data,'$.date')=?
+      AND (json_extract(data,'$.total_paise')=? OR json_extract(data,'$.title')=?)
   `,
           )
           .all(
@@ -325,7 +391,10 @@ export function inspectSplit(
             data.total_paise / 100,
             data.amount_basis ?? "bill_total",
             data.total_paise / 100,
+            d.contact_id,
             data.date,
+            data.total_paise,
+            data.title,
           )
       : [];
   return {
@@ -367,6 +436,8 @@ export function reviewSplit(
   context?: OwnerContext,
 ) {
   const owner = requireOwner(context);
+  if (owner.split_review_batch)
+    throw new Error("Use batch approval for a queue-summary reply.");
   if (
     owner.split_review &&
     (owner.split_review.id !== input.id ||
@@ -408,12 +479,14 @@ export function reviewSplit(
     if (
       db
         .prepare(
-          "SELECT 1 FROM split_inbox WHERE contact_id=? AND status IN ('pending','processing','failed')",
+          `SELECT 1 FROM split_inbox WHERE contact_id=? AND (
+            (status IN ('pending','processing','failed') AND (COALESCE(target_draft_id,draft_id)=? OR (target_draft_id IS NULL AND draft_id IS NULL)))
+            OR (target_draft_id=? AND draft_id IS NULL AND media!='[]' AND status='done' AND route='chat'))`,
         )
-        .get(d.contact_id)
+        .get(d.contact_id, d.id, d.id)
     )
       throw new Error(
-        "A sender update is still being processed. Review after it finishes.",
+        "A sender update is still being processed or a receipt needs clarification. Review after it is resolved.",
       );
     const data = splitDataSchema.parse(JSON.parse(d.data));
     const sums = calculateSplit(data);

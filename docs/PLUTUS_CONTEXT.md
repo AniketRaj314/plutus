@@ -89,7 +89,9 @@ or send a live canary without the separately authorized rollout action.
 - Connected recipients and contributors can start a new expense in either direction,
   including during a conversation about an old request. Text, photo/image files
   and PDFs belong to a durable draft with retained evidence and version history.
-- Keep one open draft per contact, including rejected drafts awaiting correction.
+- Each expense is a separate proposal. Submitted or rejected proposals never
+  prevent a friend from starting another; unfinished proposals can also coexist.
+  A separate conversational focus and exact reply references select the bill.
   Preserve earlier payer/date/item instructions when a receipt arrives later.
   Ask only missing questions. Split fees/discounts proportionally, using exact
   integer/rational arithmetic and showing the final paise allocation.
@@ -114,6 +116,15 @@ or send a live canary without the separately authorized rollout action.
   today/yesterday wording or sent_at masquerading as the purchase date. Missing
   expense dates are explicit. Resolve relative dates against the sender's message
   time in Asia/Kolkata.
+- Owners can review a fixed summary of up to 25 submitted proposals, then approve
+  all shown in a later turn. Every summary part must be delivered. Approval covers
+  only the saved versions, skips changed/blocked/duplicate-flagged entries, and
+  never includes arrivals after the summary. Summaries expire after 24 hours;
+  repeat approval returns the original outcome without writing again.
+- Receipts are associated only after selecting their expense. An ambiguous
+  attachment stays unassigned; an explicitly targeted unresolved receipt blocks
+  approval of that bill. Ignoring an unassigned receipt requires the sender's
+  explicit instruction and retains the original evidence.
 - See [recipient split drafts](recipient-split-drafts.md) for rollout and limits.
 
 ## AmEx email templates
