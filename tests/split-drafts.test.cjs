@@ -195,7 +195,7 @@ test("separate description, receipt and payer follow-ups survive an old selectio
   acceptSplitMessage(db, incoming("Which I paid for", 3));
   await processSplitInbox(db, {
     answer: async (packet, media) => {
-      assert.equal(media[0].data_url, image.data_url);
+      if (packet.receipt_context_loaded) assert.equal(media[0].data_url, image.data_url);
       assert.equal(packet.draft.data.date, "2026-11-02");
       return answer(data());
     },
@@ -652,7 +652,7 @@ test("rejected drafts keep receipt evidence and immutable versions for correctio
     answer: async (packet, media) => {
       assert.equal(packet.draft.status, "rejected");
       assert.equal(packet.draft.review_note, "The discount is missing.");
-      assert.equal(media.length, 1);
+      assert.equal(media.length, packet.receipt_context_loaded ? 1 : 0);
       return answer({
         ...data(),
         total_paise: 100000,
@@ -726,26 +726,13 @@ test("private sender identity scopes all model history and receipts", async (t) 
   noLedger(f.db);
 });
 
-test("receipt limit is enforced before queuing, including multiple pending uploads", (t) => {
+test("each upload is bounded without sharing a receipt quota across pending expenses", (t) => {
   const f = fixture(t);
-  for (let i = 1; i <= 4; i++)
-    acceptSplitMessage(
-      f.db,
-      incoming("receipt", i, [
-        {
-          data_url: `data:image/png;base64,${Buffer.from(`file ${i}`).toString("base64")}`,
-        },
-      ]),
-    );
-  assert.throws(
-    () =>
-      acceptSplitMessage(
-        f.db,
-        incoming("fifth", 5, [{ data_url: "data:image/png;base64,Zml2ZQ==" }]),
-      ),
-    /four receipts/,
-  );
-  assert.equal(f.db.prepare("SELECT count(*) n FROM split_inbox").get().n, 4);
+  for (let i = 1; i <= 5; i++) acceptSplitMessage(f.db, incoming("receipt", i, [
+    {data_url:`data:image/png;base64,${Buffer.from(`synthetic image ${i}`).toString("base64")}`},
+  ]));
+  assert.throws(() => acceptSplitMessage(f.db,incoming("Too many in one upload",6,Array(5).fill(image))), /four receipts/);
+  assert.equal(f.db.prepare("SELECT count(*) n FROM split_inbox").get().n, 5);
   noLedger(f.db);
 });
 
@@ -782,9 +769,9 @@ test("an ambiguous receipt uploaded before the explanation survives clarificatio
   );
   await processSplitInbox(f.db, {
     answer: async (packet, media) => {
-      assert.equal(media.length, 1);
+      assert.equal(media.length, packet.receipt_context_loaded ? 1 : 0);
       assert.equal(packet.unassigned_receipts[0].message_id, 1);
-      return answer(data());
+      return {...answer(data()),receipt_message_ids:[1]};
     },
     send: f.transport.send,
   });

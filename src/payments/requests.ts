@@ -18,6 +18,7 @@ export interface OwnerContext {
   bill_ids?: string[];
   owner_message_id?: number;
   split_review?: { id: string; revision: number };
+  split_review_batch?: string;
 }
 
 export function requireOwner(context?: OwnerContext): OwnerContext {

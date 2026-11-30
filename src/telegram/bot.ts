@@ -21,6 +21,7 @@ import {
 } from "./media";
 import type { AgentImageInput } from "../agent/image-input";
 import { acceptSplitMessage, processSplitInbox, SplitInputError, type AnswerSplit } from "../payments/split-conversation";
+import { approveSplitReviewBatch, ownerSplitBatchReference } from "../payments/split-review-queue";
 import { reviewSplit } from "../payments/split-drafts";
 import { deliverSplitMessages, ownerSplitReference } from "../payments/split-outbox";
 
@@ -463,6 +464,21 @@ export async function handleTelegramUpdate(
     return;
   }
 
+  const batchReference = ownerSplitBatchReference(db,String(message.chat.id),message.message_thread_id,message.reply_to_message?.message_id);
+  if (batchReference && /^approve all(?: shown)?[.!]?$/i.test(userMessage)) {
+    let response: string;
+    try {
+      const result = approveSplitReviewBatch(db,batchReference,{role:"owner",actor:`telegram:${actor.telegram_user_id}`,source:"telegram",request_id:String(update.update_id),split_review_batch:batchReference});
+      response = `Approved ${result.approved.length} reviewed expense(s). ${result.skipped.length} need separate review. New submissions were not included.`;
+      if (result.skipped.length) response += "\n" + result.skipped.map(row => {
+        const draft = db.prepare("SELECT data FROM split_drafts WHERE id=?").get(row.id) as {data:string}|undefined;
+        return `${draft ? JSON.parse(draft.data).title : "Expense"}: ${row.reason}`;
+      }).join("\n");
+      await deliverSplitMessages(db,{send:dependencies.sendConversationMessage});
+    } catch (error) {response = error instanceof Error ? error.message : "Could not approve this review summary.";}
+    await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,response,{thread_id:message.message_thread_id,reply_to_message_id:message.message_id});
+    return;
+  }
   const splitReference = actor.role === "owner" ? ownerSplitReference(db,String(message.chat.id),message.message_thread_id,message.reply_to_message?.message_id) : undefined;
   if (actor.role === "owner" && splitReference && /^(approve|reject)[.!]?$/i.test(userMessage)) {
     let response: string;
@@ -510,8 +526,10 @@ export async function handleTelegramUpdate(
       replied_to_transaction_id: linkedTransactionId,
       replied_to_payment_request_id: ownerReplyRequest(db, String(message.chat.id), message.message_thread_id, message.reply_to_message?.message_id),
       replied_to_split_draft: splitReference,
+      replied_to_split_review_batch: batchReference,
       images,
     });
+    await deliverSplitMessages(db,{send:dependencies.sendConversationMessage});
     await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id, reply, {
       thread_id: message.message_thread_id,
       reply_to_message_id: message.message_id,

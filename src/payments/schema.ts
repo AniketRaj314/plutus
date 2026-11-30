@@ -1,7 +1,8 @@
 import type Database from "better-sqlite3";
 
 export function migratePaymentRequests(db: Database.Database): void {
-  db.exec(`
+  db.transaction(() => {
+    db.exec(`
     CREATE TABLE IF NOT EXISTS split_drafts (
       id TEXT PRIMARY KEY, contact_id TEXT NOT NULL REFERENCES contacts(id),
       user_id TEXT NOT NULL, revision INTEGER NOT NULL DEFAULT 1,
@@ -9,8 +10,17 @@ export function migratePaymentRequests(db: Database.Database): void {
       raw_transaction_id TEXT, reviewed_by TEXT, review_note TEXT,
       created_at TEXT NOT NULL, updated_at TEXT NOT NULL
     );
-    CREATE UNIQUE INDEX IF NOT EXISTS split_draft_active ON split_drafts(contact_id)
-      WHERE status IN ('draft','submitted','rejected');
+    DROP INDEX IF EXISTS split_draft_active;
+    CREATE INDEX IF NOT EXISTS split_draft_queue ON split_drafts(contact_id,status,updated_at);
+    CREATE TABLE IF NOT EXISTS split_chat_focus (
+      contact_id TEXT PRIMARY KEY REFERENCES contacts(id),
+      draft_id TEXT NOT NULL REFERENCES split_drafts(id)
+    );
+    CREATE TABLE IF NOT EXISTS split_review_batches (
+      id TEXT PRIMARY KEY, created_by TEXT NOT NULL, request_id TEXT NOT NULL,
+      items TEXT NOT NULL, summary TEXT NOT NULL, created_at TEXT NOT NULL,
+      expires_at TEXT NOT NULL, result TEXT
+    );
     CREATE TABLE IF NOT EXISTS split_draft_versions (
       draft_id TEXT NOT NULL REFERENCES split_drafts(id), revision INTEGER NOT NULL,
       data TEXT NOT NULL, created_at TEXT NOT NULL, PRIMARY KEY(draft_id,revision)
@@ -116,5 +126,9 @@ export function migratePaymentRequests(db: Database.Database): void {
     );
     CREATE INDEX IF NOT EXISTS idx_payment_chat_outbox ON payment_chat_outbox(status,next_attempt_at);
     CREATE INDEX IF NOT EXISTS idx_payment_chat_events ON payment_chat_events(status,id);
-  `);
+    `);
+    const columns = db.prepare("PRAGMA table_info(split_inbox)").all() as Array<{name:string}>;
+    if (!columns.some(column => column.name === "target_draft_id"))
+      db.exec("ALTER TABLE split_inbox ADD COLUMN target_draft_id TEXT REFERENCES split_drafts(id)");
+  })();
 }
