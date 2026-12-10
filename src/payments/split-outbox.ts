@@ -1,3 +1,5 @@
+import { billRevision } from "./bill-context";
+import { traceTurn } from "../conversations/trace";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import type { AgentImageInput } from "../agent/image-input";
@@ -24,6 +26,17 @@ export interface SplitDelivery {
   text: string;
   media: string | null;
   attempts: number;
+  dedupe_key: string;
+  topic_id?: string|null;
+  question_id?: string|null;
+  context_signature?: string|null;
+}
+function contextSignature(db:Database.Database,topicId:string,questionId?:string|null):string {
+  const t=db.prepare("SELECT id,contact_id,bill_id,revision FROM conversation_topics WHERE id=?").get(topicId) as {id:string;contact_id:string;bill_id:string|null;revision:number}|undefined;
+  if(!t)throw new Error("Unknown conversation topic");
+  const explanation=t.bill_id ? db.prepare("SELECT state,revision,updated_at FROM bill_explanations WHERE bill_id=? AND contact_id=?").get(t.bill_id,t.contact_id) : null;
+  const q=questionId ? db.prepare("SELECT topic_id FROM conversation_questions WHERE id=?").get(questionId) : null;
+  return JSON.stringify({topic:t,explanation,bill_revision:t.bill_id ? billRevision(db,t.bill_id) : null,question:q});
 }
 export function ownerDestination() {
   return {
@@ -46,6 +59,9 @@ export function queueSplitMessage(
     draft?: SplitDraft;
     replyTo?: number;
     media?: AgentImageInput;
+    topicId?: string;
+    questionId?: string;
+    answersQuestion?: boolean;
   },
 ): void {
   if (!input.media && input.text.length > 3000) {
@@ -70,7 +86,7 @@ export function queueSplitMessage(
   const at = new Date().toISOString();
   db.prepare(
     `INSERT OR IGNORE INTO split_outbox(id,contact_id,user_id,contact_version,draft_id,revision,dedupe_key,
-    audience,chat_id,thread_id,reply_to_message_id,text,media,next_attempt_at,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+    audience,chat_id,thread_id,reply_to_message_id,text,media,next_attempt_at,created_at,topic_id,question_id,answers_question,context_signature) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
   ).run(
     randomUUID(),
     person.contact_id,
@@ -87,6 +103,8 @@ export function queueSplitMessage(
     input.media ? JSON.stringify(input.media) : null,
     at,
     at,
+    input.topicId ?? null, input.questionId ?? null, input.answersQuestion ? 1 : 0,
+    input.topicId ? contextSignature(db,input.topicId,input.questionId) : null,
   );
 }
 export type SendSplitMedia = (
@@ -126,6 +144,14 @@ const sendMedia: SendSplitMedia = async (row, media) => {
   }
   return telegramMessageResult(response);
 };
+export function refreshQuestionDeliveryStates(db: Database.Database): void {
+  db.exec(`UPDATE conversation_questions SET state=CASE
+    WHEN EXISTS (SELECT 1 FROM split_outbox o WHERE o.question_id=conversation_questions.id AND o.answers_question=1 AND o.status='sent') THEN 'answered'
+    WHEN EXISTS (SELECT 1 FROM split_outbox o WHERE o.question_id=conversation_questions.id AND o.answers_question=1 AND o.status IN ('queued','sending')) THEN 'reply_queued'
+    WHEN EXISTS (SELECT 1 FROM split_outbox o WHERE o.question_id=conversation_questions.id AND o.answers_question=1 AND o.status IN ('failed','uncertain')) THEN 'reply_attention'
+    ELSE 'waiting_owner' END
+    WHERE state!='answered' AND EXISTS (SELECT 1 FROM split_outbox o WHERE o.question_id=conversation_questions.id AND o.answers_question=1)`);
+}
 export async function deliverSplitMessages(
   db: Database.Database,
   options: {
@@ -139,6 +165,7 @@ export async function deliverSplitMessages(
   db.prepare(
     "UPDATE split_outbox SET status='uncertain',error_code='interrupted_send' WHERE status='sending' AND lease_until<=?",
   ).run(at);
+  refreshQuestionDeliveryStates(db);
   if (process.env.PAYMENT_REQUEST_DELIVERY_ENABLED !== "true") return;
   const rows = db
     .prepare(
@@ -163,6 +190,7 @@ export async function deliverSplitMessages(
         : null;
       const owner = ownerDestination();
       if (
+        (r.topic_id && r.context_signature !== contextSignature(db,r.topic_id,r.question_id)) ||
         !person ||
         person.contact_id !== r.contact_id ||
         person.delivery_status !== "ready" ||
@@ -189,12 +217,22 @@ export async function deliverSplitMessages(
         : await (options.send ?? sendPaymentMessage)(row.chat_id, row.text, {
             thread_id: row.thread_id ?? undefined,
             reply_to_message_id: row.reply_to_message_id ?? undefined,
+            inline_keyboard: row.question_id && row.audience==='owner'
+              ? [[{text:"Review question",callback_data:`cv:review:${row.id}`}]]
+              : row.draft_id && row.audience==='owner' && row.revision !== null && row.dedupe_key.startsWith('review:') && !row.dedupe_key.includes(':part:')
+                ? [[{text:"Approve",callback_data:`cv:approve:${row.id}`},{text:"Reject",callback_data:`cv:reject:${row.id}`}]]
+                : row.topic_id && row.audience==='recipient' && row.dedupe_key.startsWith('conversation-reply:')
+                  ? [[{text:"Explain this bill",callback_data:`cv:explain:${row.id}`}]] : undefined,
           });
       if (!Number.isInteger(messageId))
         throw new DeliveryError("invalid_result", "uncertain");
-      db.prepare(
-        "UPDATE split_outbox SET status='sent',telegram_message_id=?,lease_until=NULL,error_code=NULL WHERE id=?",
-      ).run(messageId, row.id);
+      db.transaction(()=>{
+        db.prepare("UPDATE split_outbox SET status='sent',telegram_message_id=?,sent_at=?,lease_until=NULL,error_code=NULL WHERE id=?")
+          .run(messageId,new Date().toISOString(),row.id);
+        const link=db.prepare("SELECT question_id,answers_question FROM split_outbox WHERE id=?").get(row.id) as {question_id:string|null;answers_question:number};
+        if(link.question_id && link.answers_question) db.prepare("UPDATE conversation_questions SET state='answered',updated_at=? WHERE id=?").run(at,link.question_id);
+      })();
+      traceTurn(db,`delivery:${row.id}`,"sent",{outbox_id:row.id,message_id:messageId});
     } catch (error) {
       const e =
         error instanceof DeliveryError
@@ -212,8 +250,10 @@ export async function deliverSplitMessages(
         new Date(now.getTime() + e.retryAfter * 1000).toISOString(),
         row.id,
       );
+      traceTurn(db,`delivery:${row.id}`,"failure",{outbox_id:row.id,outcome:e.outcome,code:e.code});
     }
   }
+  refreshQuestionDeliveryStates(db);
 }
 export function ownerSplitReference(
   db: Database.Database,

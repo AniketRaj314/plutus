@@ -1,3 +1,4 @@
+import { pruneTraces } from "../conversations/trace";
 import cron from "node-cron";
 import type Database from "better-sqlite3";
 import { configureScheduler, runSchedulerCycle } from "../scheduler/status";
@@ -18,6 +19,7 @@ export function startPaymentRequestDelivery(db: Database.Database): void {
   const tick = () =>
     runSchedulerCycle("payment_requests", async () => {
       try {
+        pruneTraces(db);
         await deliverPaymentRequests(db);
         await deliverPaymentQrs(db);
         await processRecipientConversations(db);

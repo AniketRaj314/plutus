@@ -34,10 +34,11 @@ or send a live canary without the separately authorized rollout action.
 
 ## Bill conversations (approved October 30, 2026)
 
-- Recipient chats remember a selected sent request. Unthreaded follow-ups use that
-  context for up to 24 hours; ambiguous bills require a short choice. `/splits`
-  selects another request. Contributors can ask naturally about their broader tab
-  or use `/tab`, without discarding a pending draft.
+- Conversations have persistent contact-scoped topics independent of payment
+  requests. Confirmed recipient-specific bill explanations can be discussed
+  without first requesting payment. The shared history includes actual delivered
+  replies and owner relays. Clarify ambiguous references without forcing a menu.
+  Contributors retain access to their broader bilateral tab; recipients do not.
 - Explain amounts only on request, from confirmed, recipient-specific bill
   explanations. Owner discussions are private source material, linked by exact
   bill identity, never loaded into the recipient assistant. Tentative/private
@@ -46,9 +47,12 @@ or send a live canary without the separately authorized rollout action.
 - Notify Aniket for disputes, payment claims, unresolved questions and explicit
   relay requests. Routine supported answers and small talk do not notify him.
   Acknowledgements reflect actual delivery, not just database persistence.
-- Owner notification replies carry the bill reference. Discussing/correcting a
-  bill stays private. An explicit request to tell the recipient authorizes a
-  tracked reply. Reviewing a concern never settles debt.
+- Owner notification replies carry the question reference. Correcting the bill
+  updates that question's persistent association and recipient-safe facts.
+  Private owner discussion remains private. An explicit request to reply sends
+  the authorized answer and reports its actual text and delivery status. A
+  context acknowledgement does not resolve an unanswered financial question.
+  A recorded share, a collection request and a ledger change are distinct actions.
 - The conversational inbox and outbox survive restarts and deduplicate updates.
   Only explicit owner approval permits retry of uncertain Telegram outcomes.
   The existing delivery gate covers these messages. No historic replies are
@@ -151,3 +155,19 @@ or send a live canary without the separately authorized rollout action.
 - Validate a clean Node 22 install and build with `NODE_ENV=production`, then run
   the tests. After merge, confirm the build logs use the explicit install command,
   the live version is correct, and enabled schedulers complete successful cycles.
+
+## Conversation coordination and diagnostics
+
+- New approved proposals expose the submitting contact's original allocation as
+  confirmed bill context. Financial changes invalidate earlier explanations.
+- Queued topic replies recheck their context and permissions at delivery. Failed
+  receipt processing does not block unrelated conversations; unresolved evidence
+  still blocks approval where necessary. Natural replies and optional Telegram
+  controls use the same authorization and version checks.
+- Private per-turn diagnostics retain supplied context, routing output, tool
+  activity and delivery references for 30 days. They exclude credentials,
+  attachment bytes and model private reasoning. Existing conversation evidence
+  remains separate. Never publish real traces or use them as fixtures.
+- See [conversation design and rollout](conversations.md) for migrations, recovery,
+  owner-only debugging and opt-in synthetic model evaluations. This documents
+  intended behavior; verify deployment before claiming it is live.

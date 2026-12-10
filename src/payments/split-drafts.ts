@@ -1,3 +1,4 @@
+import { saveBillExplanation } from "./bill-context";
 import { randomUUID } from "node:crypto";
 import type Database from "better-sqlite3";
 import { z } from "zod";
@@ -503,7 +504,7 @@ export function reviewSplit(
         throw new Error(
           "Possible existing transaction or reported share found. Review possible duplicates and link the existing debit when appropriate before approving.",
         );
-      rawId = recordApprovedSplit(
+      const approved = recordApprovedSplit(
         db,
         d,
         data,
@@ -513,6 +514,11 @@ export function reviewSplit(
         input.existing_raw_transaction_id,
         input.note,
       );
+      rawId=approved.rawId;
+      saveBillExplanation(db,{
+        reference_id:approved.entryId,contact_id:d.contact_id,state:"confirmed",source_message_ids:[],
+        explanation:`${data.title} (${data.date}). Owner-approved original allocation. ${data.payer === "sender" ? `You paid; Aniket's recorded share was ${rupees(sums.owner_paise)}.` : `Aniket paid; your recorded share was ${rupees(sums.sender_paise)}.`} ${data.amount_basis === "owed_share" ? "Only this portion was reported; the full bill is unknown." : `Submitted items: ${data.items.map(i=>`${i.name} ${rupees(i.amount_paise)}, Aniket ${i.owner_parts}/${i.total_parts}`).join("; ")}. Shared charges and discounts were allocated proportionally: ${data.adjustments.map(a=>`${a.label} ${rupees(a.amount_paise)}`).join("; ") || "none"}.`} This explains the original allocation, not today's outstanding balance.`,
+      },owner);
       setContextFact(db, {
         scope_type: rawId ? "transaction" : "person",
         scope_id: rawId ?? person.counterparty_name,
@@ -572,7 +578,7 @@ function recordApprovedSplit(
   actor: string,
   existingId?: string,
   note?: string,
-): string | null {
+): {rawId:string|null;entryId:string} {
   const shareOnly = data.amount_basis === "owed_share";
   const createdBy = `owner_approval:${actor}`;
   const occurredAt = `${data.date}T12:00:00+05:30`;
@@ -715,5 +721,5 @@ function recordApprovedSplit(
       source: createdBy,
       confidence: 1,
     });
-  return raw?.id ?? null;
+  return {rawId:raw?.id ?? null,entryId:entry.id};
 }

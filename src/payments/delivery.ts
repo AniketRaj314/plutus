@@ -18,7 +18,7 @@ export class DeliveryError extends Error {
 export type SendPaymentMessage = (
   chatId: string,
   message: string,
-  options?: { thread_id?: number; reply_to_message_id?: number },
+  options?: { thread_id?: number; reply_to_message_id?: number; inline_keyboard?: Array<Array<{text:string;callback_data:string}>> },
 ) => Promise<number>;
 
 export const sendPaymentMessage: SendPaymentMessage = async (
@@ -46,6 +46,7 @@ export const sendPaymentMessage: SendPaymentMessage = async (
               allow_sending_without_reply: true,
             }
           : undefined,
+        reply_markup: options.inline_keyboard ? {inline_keyboard:options.inline_keyboard} : undefined,
         text: chunks[0],
         parse_mode: "HTML",
         link_preview_options: { is_disabled: true },
