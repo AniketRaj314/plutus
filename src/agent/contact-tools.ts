@@ -1,3 +1,4 @@
+import { conversationTools } from "../conversations/tools";
 import { z } from "zod";
 import { ensureContact, listContacts, updateContact } from "../contacts/store";
 import { createContactInvite, setContactAccess } from "../telegram/access";
@@ -36,6 +37,7 @@ const recipient = z
   .strict();
 
 export const contactTools: V2ToolDefinition[] = [
+  ...conversationTools,
   {
     name: "list_split_drafts",
     requiresOwner: true,

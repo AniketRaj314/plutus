@@ -1,3 +1,5 @@
+import { createHash } from "node:crypto";
+import { ownerQuestionReference } from "../conversations/store";
 import TelegramBot from "node-telegram-bot-api";
 import type Database from "better-sqlite3";
 import { getContext, setContext, deleteContext } from "../db/queries";
@@ -290,6 +292,7 @@ export interface TelegramIncomingMessage {
 export interface TelegramUpdate {
   update_id: number;
   message?: TelegramIncomingMessage;
+  callback_query?: { id:string; from:{id:number|string;is_bot?:boolean}; data?:string; message?:TelegramIncomingMessage };
 }
 
 export function resolveTelegramActor(
@@ -331,6 +334,7 @@ interface TelegramHandlerDependencies {
   sendToIncomingChat?: typeof sendMessageToChat;
   sendOwnerMessage?: typeof sendMessage;
   sendTyping?: typeof sendTypingActionToChat;
+  answerCallback?: (id:string)=>Promise<unknown>;
   loadImages?: (message: TelegramIncomingMessage) => Promise<AgentImageInput[]>;
   answerRecipient?: AnswerRecipient;
   sendConversationMessage?: SendPaymentMessage;
@@ -348,8 +352,31 @@ export async function handleTelegramUpdate(
   update: TelegramUpdate,
   dependencies: TelegramHandlerDependencies = {}
 ): Promise<void> {
-  const message = update.message;
+  let message = update.message;
+  if(update.callback_query) {
+    const callback=update.callback_query, original=callback.message;
+    const match=callback.data?.match(/^cv:(review|approve|reject|explain):([a-f0-9-]{36})$/);
+    if(!original || !match)return;
+    const candidate={...original,from:callback.from};
+    const actor=resolveTelegramActor(db,candidate);
+    if(!actor)return;
+    const row=db.prepare("SELECT * FROM split_outbox WHERE id=? AND status='sent' AND chat_id=? AND thread_id IS ? AND telegram_message_id=?")
+      .get(match[2],String(original.chat.id),original.message_thread_id??null,original.message_id) as
+      {audience:string;user_id:string;question_id:string|null;topic_id:string|null;draft_id:string|null}|undefined;
+    if(!row || (row.audience==='owner' ? actor.role!=='owner' : actor.telegram_user_id!==row.user_id))return;
+    if(match[1]==='review' && (!row.question_id || actor.role!=='owner'))return;
+    if(['approve','reject'].includes(match[1]) && (!row.draft_id || actor.role!=='owner'))return;
+    if(match[1]==='explain' && (!row.topic_id || actor.role==='owner'))return;
+    await (dependencies.answerCallback ?? (id=>getBot().answerCallbackQuery(id)))(callback.id);
+    const callbackMessageId=-Number.parseInt(createHash('sha256').update(callback.id).digest('hex').slice(0,12),16);
+    message={...candidate,message_id:callbackMessageId,date:Math.floor(Date.now()/1000),photo:undefined,document:undefined,caption:undefined,
+      reply_to_message:{message_id:original.message_id},
+      text:match[1]==='review' ? 'Review this question and suggest an answer. Do not send it yet.' :
+        match[1]==='explain' ? 'Please explain my recorded share for this bill.' : match[1]};
+  }
   if (!message) return;
+  // Callback IDs deduplicate internal turns; replies must target a real Telegram message.
+  const responseMessageId = update.callback_query?.message?.message_id ?? message.message_id;
   const hasImage = Boolean(message.photo?.length || message.document);
   if (!message.text && !message.caption && !hasImage) return;
 
@@ -371,7 +398,7 @@ export async function handleTelegramUpdate(
         claim.contributor.role === "contributor"
           ? `Access confirmed as ${claim.contributor.counterparty_name}. You can discuss shared expenses in either direction, upload receipts for Aniket to approve, and see your shared tab with him. Use /stop_requests to pause payment requests.`
           : `Connected as ${claim.contributor.counterparty_name}. Violet can now send you payment requests from Aniket. You can ask about a request or describe a new shared expense in either direction, with receipts if you have them. Aniket approves balance changes. Use /stop_requests to pause requests.`,
-        { thread_id: message.message_thread_id, reply_to_message_id: message.message_id }
+        { thread_id: message.message_thread_id, reply_to_message_id: responseMessageId }
       );
       if (!claim.was_existing) {
         await (dependencies.sendOwnerMessage ?? sendMessage)(
@@ -382,7 +409,7 @@ export async function handleTelegramUpdate(
       await sendIncoming(
         message.chat.id,
         "That invitation is invalid or expired. Ask Aniket for a new one.",
-        { thread_id: message.message_thread_id, reply_to_message_id: message.message_id }
+        { thread_id: message.message_thread_id, reply_to_message_id: responseMessageId }
       );
     }
     return;
@@ -395,7 +422,7 @@ export async function handleTelegramUpdate(
         String(message.chat.id) === String(message.from.id) && getTelegramAccessStatus().valid) {
       await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,
         "Hi, I'm Violet, Aniket's assistant. Ask Aniket for your personal Start Violet invitation link to connect your split requests. Starting this chat alone doesn't link you to any financial records.",
-        { reply_to_message_id: message.message_id });
+        { reply_to_message_id: responseMessageId });
       return;
     }
     console.warn(
@@ -415,7 +442,7 @@ export async function handleTelegramUpdate(
       text:message.text ?? message.caption ?? "[Attachment received; please describe the payment or question in text.]",
       reply_to_message_id:message.reply_to_message?.message_id,
     });
-    if (result.text && !result.duplicate) await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,result.text,{reply_to_message_id:message.message_id});
+    if (result.text && !result.duplicate) await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,result.text,{reply_to_message_id:responseMessageId});
     if (result.event_id) await processRecipientConversations(db, { answer: dependencies.answerRecipient, send: dependencies.sendConversationMessage });
     return;
   }
@@ -436,7 +463,7 @@ export async function handleTelegramUpdate(
         error.userMessage,
         {
           thread_id: message.message_thread_id,
-          reply_to_message_id: message.message_id,
+          reply_to_message_id: responseMessageId,
         }
       );
       return;
@@ -447,7 +474,7 @@ export async function handleTelegramUpdate(
     const person = getTelegramRecipient(db,actor.telegram_user_id);
     if (person?.delivery_status !== "ready") {
       await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,
-        "Your split chat is paused. Use /resume_requests to continue.",{reply_to_message_id:message.message_id});
+        "Your split chat is paused. Use /resume_requests to continue.",{reply_to_message_id:responseMessageId});
       return;
     }
     try {
@@ -456,7 +483,7 @@ export async function handleTelegramUpdate(
         replyTo:message.reply_to_message?.message_id,media:images,sentAt:message.date});
     } catch (error) {
       if (!(error instanceof SplitInputError)) throw error;
-      await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,error.message,{reply_to_message_id:message.message_id});
+      await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,error.message,{reply_to_message_id:responseMessageId});
       return;
     }
     await processSplitInbox(db,{answer:dependencies.answerSplit,answerRecipient:dependencies.answerRecipient,send:dependencies.sendConversationMessage});
@@ -476,7 +503,7 @@ export async function handleTelegramUpdate(
       }).join("\n");
       await deliverSplitMessages(db,{send:dependencies.sendConversationMessage});
     } catch (error) {response = error instanceof Error ? error.message : "Could not approve this review summary.";}
-    await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,response,{thread_id:message.message_thread_id,reply_to_message_id:message.message_id});
+    await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,response,{thread_id:message.message_thread_id,reply_to_message_id:responseMessageId});
     return;
   }
   const splitReference = actor.role === "owner" ? ownerSplitReference(db,String(message.chat.id),message.message_thread_id,message.reply_to_message?.message_id) : undefined;
@@ -491,7 +518,7 @@ export async function handleTelegramUpdate(
       await deliverSplitMessages(db,{send:dependencies.sendConversationMessage});
     } catch (error) { response = error instanceof Error ? error.message : "Could not review this draft."; }
     await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id,response,
-      {thread_id:message.message_thread_id,reply_to_message_id:message.message_id});
+      {thread_id:message.message_thread_id,reply_to_message_id:responseMessageId});
     return;
   }
 
@@ -518,22 +545,28 @@ export async function handleTelegramUpdate(
     4000
   );
 
+  const conversationQuestion=ownerQuestionReference(db,String(message.chat.id),message.message_thread_id,message.reply_to_message?.message_id);
+  if(conversationQuestion) db.prepare("INSERT OR REPLACE INTO owner_conversation_messages(chat_id,thread_id,message_id,question_id) VALUES (?,?,?,?)")
+    .run(String(message.chat.id),message.message_thread_id??0,message.message_id,conversationQuestion);
   try {
     const reply = await (dependencies.runOwnerAgent ?? runAgent)(db, {
       user_message: userMessage,
       interface: "telegram",
       owner_context: { role:"owner", actor:`telegram:${actor.telegram_user_id}`, source:"telegram", request_id:String(update.update_id) },
       replied_to_transaction_id: linkedTransactionId,
+      replied_to_conversation_question: conversationQuestion,
       replied_to_payment_request_id: ownerReplyRequest(db, String(message.chat.id), message.message_thread_id, message.reply_to_message?.message_id),
       replied_to_split_draft: splitReference,
       replied_to_split_review_batch: batchReference,
       images,
     });
     await deliverSplitMessages(db,{send:dependencies.sendConversationMessage});
-    await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id, reply, {
+    const responseId=await (dependencies.sendToIncomingChat ?? sendMessageToChat)(message.chat.id, reply, {
       thread_id: message.message_thread_id,
-      reply_to_message_id: message.message_id,
+      reply_to_message_id: responseMessageId,
     });
+    if(conversationQuestion) db.prepare("INSERT OR REPLACE INTO owner_conversation_messages(chat_id,thread_id,message_id,question_id) VALUES (?,?,?,?)")
+      .run(String(message.chat.id),message.message_thread_id??0,responseId,conversationQuestion);
   } catch (err) {
     const diagnostic = recordAgentError(db, {
       interface: "telegram",
@@ -547,7 +580,7 @@ export async function handleTelegramUpdate(
       `Something went wrong. Error ID: ${diagnostic.error_ref}\nSend me this ID and I can inspect it.`,
       {
         thread_id: message.message_thread_id,
-        reply_to_message_id: message.message_id,
+        reply_to_message_id: responseMessageId,
       }
     );
   } finally {

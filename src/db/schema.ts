@@ -1,6 +1,7 @@
 import Database from "better-sqlite3";
 import { nanoid } from "nanoid";
 import { migrateContacts } from "../contacts/store";
+import { migrateConversations } from "../conversations/schema";
 import { migratePaymentRequests } from "../payments/schema";
 
 export function getDb(path: string): Database.Database {
@@ -463,6 +464,7 @@ export function runMigrations(db: Database.Database): void {
   seedCanonicalContextFacts(db);
   migrateContacts(db);
   migratePaymentRequests(db);
+  migrateConversations(db);
 }
 
 function seedCreditCards(db: Database.Database): void {
